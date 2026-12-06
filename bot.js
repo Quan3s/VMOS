@@ -74,6 +74,11 @@ export async function launchBrowser(config, proxyInfo, log) {
         args.push(`--proxy-server=${proxyInfo.proxy}`);
         log(`🌐 Proxy: ${proxyInfo.proxy}`);
     }
+    const extraArgs = String(process.env.VMOS_CHROME_ARGS || '').split(/\s+/).filter(Boolean);
+    if (extraArgs.length) {
+        args.push(...extraArgs);
+        log(`⚙️ Chrome extra args: ${extraArgs.join(' ')}`);
+    }
 
     log('🚀 Launch Chromium...');
     const browser = await puppeteer.launch({
@@ -155,33 +160,77 @@ async function openSettingsPage(page, log, sessionAuth) {
     await syncAuthState(page, log, sessionAuth);
     await page.goto('https://cloud.vmoscloud.com/setting', { waitUntil: 'domcontentloaded', timeout: 60000 });
 
+    const hasPasswordEdit = async () => page.evaluate(() => {
+        const visible = el => !!(el && el.offsetParent !== null);
+        const all = [...document.querySelectorAll('a, button, div, span, li')];
+        const direct = all.find(el => {
+            if (!visible(el)) return false;
+            const text = (el.innerText || el.textContent || '').trim();
+            return /change password|set password|change login password|modify password/i.test(text) && text.length < 80;
+        });
+        if (direct) return true;
+        return [...document.querySelectorAll('button,a,span,div')].some(el => {
+            if (!visible(el)) return false;
+            const t = (el.innerText || el.textContent || '').trim();
+            if (!/^(edit|sửa)$/i.test(t)) return false;
+            let c = el.parentElement;
+            for (let i = 0; i < 5 && c; i++) {
+                const txt = (c.innerText || '').replace(/\s+/g, ' ').toLowerCase();
+                if (txt.includes('login password') && txt.length < 220) return true;
+                c = c.parentElement;
+            }
+            return false;
+        });
+    });
+
     const start = Date.now();
-    let state = null;
-    while (Date.now() - start < 25000) {
-        state = await page.evaluate(() => {
+    while (Date.now() - start < 30000) {
+        const state = await page.evaluate(() => {
             const visible = el => !!(el && el.offsetParent !== null);
-            const link = [...document.querySelectorAll('a, button')].find(el => {
+            const dlg = document.querySelector('#login-dialog');
+            const all = [...document.querySelectorAll('a, button, div, span, li, p, label')];
+            const securityTab = all.some(el => {
                 if (!visible(el)) return false;
                 const text = (el.innerText || el.textContent || '').trim();
-                return /change password/i.test(text) && text.length < 40;
+                return /sign.?in and security|đăng nhập.*bảo mật/i.test(text) && text.length < 80;
             });
-            const dlg = document.querySelector('#login-dialog');
-            return {
-                url: location.href,
-                loginVisible: !!(dlg && visible(dlg)),
-                hasLink: !!link
-            };
+            return { url: location.href, loginVisible: !!(dlg && visible(dlg)), hasSecurityTab: securityTab };
         });
-        if (state.hasLink && !state.loginVisible) {
+
+        if (await hasPasswordEdit()) {
             log('✓ Trang Settings đã sẵn sàng');
-            return state;
+            return { ...state, hasLink: true };
         }
-        // Login dialog còn hiện quá lâu → session đã mất, không chờ vô ích
+
+        if (state.hasSecurityTab && !state.loginVisible) {
+            const clicked = await page.evaluate(() => {
+                const visible = el => !!(el && el.offsetParent !== null);
+                const all = [...document.querySelectorAll('*')].filter(el => {
+                    if (!visible(el)) return false;
+                    const text = (el.textContent || '').trim();
+                    return (text === 'Sign-in and security' || text === 'Sign in and security' || text === 'Security') && (el.children.length === 0 || (el.innerText||'').trim().length < 40);
+                });
+                // prefer leaf
+                all.sort((a,b)=>a.children.length-b.children.length);
+                const tab = all[0];
+                if (tab) { tab.click(); return (tab.textContent||'').trim(); }
+                return null;
+            });
+            if (clicked) {
+                log(`🖱️ Mở tab "${clicked}"...`);
+                await sleep(1500);
+                if (await hasPasswordEdit()) {
+                    log('✓ Trang Settings đã sẵn sàng');
+                    return { hasLink: true };
+                }
+            }
+        }
+
         if (state.loginVisible && Date.now() - start > 12000) break;
-        await sleep(500);
+        await sleep(700);
     }
 
-    await page.screenshot({ path: 'debug-step8-setting.png', fullPage: true });
+    await page.screenshot({ path: 'debug-step8-setting.png', fullPage: true }).catch(() => {});
     const diag = await page.evaluate(() => {
         const visible = el => !!(el && el.offsetParent !== null);
         const dlg = document.querySelector('#login-dialog');
@@ -191,10 +240,10 @@ async function openSettingsPage(page, log, sessionAuth) {
             token: localStorage.getItem('token') ? `present(${localStorage.getItem('token').length})` : 'missing',
             userId: localStorage.getItem('userId') || 'missing',
             cookieToken: /(?:^|;\s*)token=/.test(document.cookie),
-            text: (document.body.innerText || '').slice(0, 800)
+            text: (document.body.innerText || '').slice(0, 1200)
         };
     }).catch(() => ({}));
-    throw new Error('Không mở được trang Settings/Change Password sau 25s: ' + JSON.stringify(diag));
+    throw new Error('Không mở được trang Settings/Change Password sau 30s: ' + JSON.stringify(diag));
 }
 
 // ============================================================
@@ -592,20 +641,40 @@ export async function runBot(config, socket, onDone) {
 
         await openSettingsPage(page, log, sessionAuth);
 
-        log('🖱️ Click "Change Password"...');
+        log('🖱️ Click "Change Password/Edit"...');
         const clickedChange = await page.evaluate(() => {
             const visible = el => !!(el && el.offsetParent !== null);
-            const candidates = [...document.querySelectorAll('a, button')]
-                .filter(el => visible(el) && /change password/i.test((el.innerText || el.textContent || '').trim()) && (el.innerText || el.textContent || '').trim().length < 40);
-            const target = candidates.find(el => el.tagName === 'A') || candidates[0];
-            if (!target) return false;
-            target.click();
-            return true;
+            // Old UI: "Change Password" link/button
+            const direct = [...document.querySelectorAll('a, button, span, div')]
+                .filter(el => visible(el) && /change password|set password|change login password|modify password/i.test((el.innerText || el.textContent || '').trim()) && (el.innerText || el.textContent || '').trim().length < 60);
+            const directTarget = direct.find(el => el.tagName === 'A' || el.tagName === 'BUTTON') || direct[0];
+            if (directTarget) { directTarget.click(); return (directTarget.innerText||'').trim(); }
+
+            // New UI: row "Login Password ... Edit"
+            const candidates = [...document.querySelectorAll('button, a, span, div')].filter(el => {
+                if (!visible(el)) return false;
+                const t = (el.innerText || el.textContent || '').trim();
+                return /^edit$/i.test(t) || /^sửa$/i.test(t);
+            });
+            for (const btn of candidates) {
+                // look for nearby "Login Password" label
+                let container = btn.parentElement;
+                for (let i=0;i<5 && container;i++) {
+                    const txt = (container.innerText || '').replace(/\s+/g,' ').trim().toLowerCase();
+                    if (txt.includes('login password') && txt.length < 200) {
+                        btn.click();
+                        return 'edit(login password)';
+                    }
+                    container = container.parentElement;
+                }
+            }
+            return null;
         });
         if (!clickedChange) {
             await page.screenshot({ path: 'debug-step8-setting.png', fullPage: true });
-            throw new Error('Không tìm thấy "Change Password". Xem debug-step8-setting.png');
+            throw new Error('Không tìm thấy nút đổi password. Xem debug-step8-setting.png');
         }
+        log('✓ Đã click: ' + clickedChange);
 
         // Chờ đúng dialog đổi mật khẩu (không phải dialog ẩn nào khác)
         await page.waitForFunction(() => {
