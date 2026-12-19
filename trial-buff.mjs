@@ -26,6 +26,7 @@ const LANES = Math.max(1, Number(arg('lanes', 1)));
 const OUT = arg('out', 'accounts_trial.txt');
 const MIN_AGE_MS = Number(arg('min-age-min', 10)) * 60_000;
 const CTVM_PATH = arg('ctvm', process.env.CTVM_PATH || '../ctvm/src/claim-trial.js');
+const REGISTER_ONLY = args.includes('--register-only');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
@@ -65,6 +66,12 @@ async function lane(id) {
     try {
       log(`[L${id}] ${i}/${COUNT}: đăng ký...`);
       const acc = await register();
+      if (REGISTER_ONLY) {
+        fs.appendFileSync(OUT, `${acc.email}|${acc.password}\n`);
+        ok++;
+        log(`[L${id}] ${i}: ✅ ${acc.email} (register-only, không claim trial)`);
+        continue;
+      }
       const createdAt = Date.now();
       log(`[L${id}] ${i}: ${acc.email} - chờ ${Math.round(MIN_AGE_MS / 60000)} phút`);
       await sleep(Math.max(0, createdAt + MIN_AGE_MS - Date.now()));
