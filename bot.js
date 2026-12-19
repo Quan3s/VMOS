@@ -422,8 +422,30 @@ export async function runBot(config, socket, onDone) {
         }
 
         log('⏳ Chờ popup login...');
-        await page.waitForSelector('#login-dialog', { timeout: 15000 });
-        await sleep(2000);
+        // Trang chủ có thể load chậm (máy yếu/proxy chậm) và nút Sign in xuất hiện
+        // muộn -> chờ tới 60s, mỗi vòng thử click lại nút nếu popup chưa mở.
+        {
+            const deadline = Date.now() + 60000;
+            let opened = false;
+            while (Date.now() < deadline) {
+                opened = await page.evaluate(() => {
+                    const d = document.querySelector('#login-dialog');
+                    return !!(d && d.offsetParent !== null);
+                }).catch(() => false);
+                if (opened) break;
+                await page.evaluate(() => {
+                    const candidates = [...document.querySelectorAll('button, a, [role="button"]')];
+                    for (const el of candidates) {
+                        if (el.offsetParent === null) continue;
+                        const text = (el.innerText || el.textContent || '').trim();
+                        if (/^(sign|log)\s*in$|^đăng\s*nhập$|^login$/i.test(text)) { el.click(); return; }
+                    }
+                }).catch(() => {});
+                await sleep(2000);
+            }
+            if (!opened) throw new Error('Login popup không mở sau 60s');
+        }
+        await sleep(1000);
 
         log('🔎 Tìm ô nhập email...');
         const emailSelectors = [
@@ -944,6 +966,8 @@ export async function runBot(config, socket, onDone) {
         socket.emit('error', e.message);
     } finally {
         try { if (browser) await browser.close(); } catch {}
+        // Mail provider giữ WebSocket mở (cfmail) -> phải đóng để process thoát.
+        try { await mail?.close?.(); } catch {}
         try { await stopProxy(proxyInfo, log); } catch {}
         onDone();
     }
